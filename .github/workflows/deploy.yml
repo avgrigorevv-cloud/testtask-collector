@@ -7,35 +7,44 @@ on:
 
 jobs:
   deploy:
-    runs-on: self-hosted
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, X64, testtask-prod]
+    permissions:
+      contents: read
     environment: env_prod
     concurrency:
       group: deploy-testtask-collector
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Log in to Docker Hub
-        run: echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin
+        env:
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: printf '%s' "$HUB_TOKEN" | docker login -u "$HUB_USER" --password-stdin
 
       - name: Build image
         run: docker build -t testtask-collector:${{ github.sha }} -t testtask-collector:latest .
 
-      - name: Stop old container
-        run: docker stop testtask-collector || true && docker rm testtask-collector || true
-
-      - name: Verify required secrets are present
+      - name: Deploy on private ingress
+        env:
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          ADMIN_SECRET: ${{ secrets.ADMIN_SECRET }}
+          NEXT_PUBLIC_BASE_URL: ${{ secrets.NEXT_PUBLIC_BASE_URL }}
         run: |
-          test -n "${{ secrets.ADMIN_PASSWORD }}" || { echo "::error::ADMIN_PASSWORD is empty — check env_prod secrets"; exit 1; }
-          test -n "${{ secrets.ADMIN_SECRET }}" || { echo "::error::ADMIN_SECRET is empty — check env_prod secrets"; exit 1; }
-
-      - name: Run new container
-        run: |
+          : "${ADMIN_PASSWORD:?Missing ADMIN_PASSWORD}" "${ADMIN_SECRET:?Missing ADMIN_SECRET}"
+          test "${NEXT_PUBLIC_BASE_URL%/}" = https://task.uxteam.space || { echo "Check NEXT_PUBLIC_BASE_URL"; exit 1; }
+          docker network inspect testtask-ingress >/dev/null 2>&1 || docker network create testtask-ingress
+          if docker container inspect testtask-collector >/dev/null 2>&1; then
+            docker stop testtask-collector
+            docker rm testtask-collector
+          fi
           docker run -d \
-            -p 3000:3000 \
-            -e ADMIN_PASSWORD="${{ secrets.ADMIN_PASSWORD }}" \
-            -e ADMIN_SECRET="${{ secrets.ADMIN_SECRET }}" \
-            -e NEXT_PUBLIC_BASE_URL="${{ secrets.NEXT_PUBLIC_BASE_URL }}" \
+            --network testtask-ingress \
+            -e ADMIN_PASSWORD -e ADMIN_SECRET -e NEXT_PUBLIC_BASE_URL \
             -e DATABASE_URL="file:./prisma/data/dev.db" \
             -v testtask-db:/app/prisma/data \
             -v testtask-uploads-submissions:/app/uploads/submissions \
@@ -47,14 +56,11 @@ jobs:
       - name: Health check
         run: |
           for i in $(seq 1 15); do
-            if curl -fsS http://localhost:3000/admin >/dev/null; then
+            if docker exec testtask-collector node -e 'fetch("http://127.0.0.1:3000/admin", {signal: AbortSignal.timeout(4000)}).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))'; then
               echo "up"; exit 0
             fi
             sleep 2
           done
           echo "container did not come up, dumping logs"
-          docker logs testtask-collector
+          docker logs --tail 50 testtask-collector
           exit 1
-
-      - name: Prune old images
-        run: docker image prune -a -f
